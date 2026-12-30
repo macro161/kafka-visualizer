@@ -1,0 +1,7 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kafka-visualizer",
+  "compatibility_date": "2026-12-01",
+  // Static files only: no build step, no server code.
+  "assets": { "directory": "./public" }
+}

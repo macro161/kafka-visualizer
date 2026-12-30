@@ -1,0 +1,12 @@
+{
+  "name": "kafka-visualizer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8080 --directory public",
+    "test": "node --test tests/*.test.js",
+    "snippets": "node scripts/build-snippets.js",
+    "deploy": "npx wrangler deploy"
+  }
+}
