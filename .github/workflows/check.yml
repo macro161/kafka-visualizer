@@ -30,10 +30,14 @@ jobs:
           distribution: temurin
           java-version: 21
           cache: maven
-          cache-dependency-path: examples/java/pom.xml
+          cache-dependency-path: examples/*/pom.xml
+      - name: Compile the Spring examples
+        run: mvn -B -ntp -f examples/spring/pom.xml compile
       - name: Start a three-broker cluster
         run: docker compose up -d --wait
       - name: Run every example against it
+        env:
+          JDBC_URL: jdbc:postgresql://localhost:5432/postgres?user=postgres&password=example
         run: mvn -B -ntp -f examples/java/pom.xml compile exec:java
       - name: Broker logs
         if: failure()

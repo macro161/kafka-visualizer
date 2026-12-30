@@ -52,3 +52,14 @@ services:
       KAFKA_NODE_ID: 3
       KAFKA_LISTENERS: "INTERNAL://:19092,CONTROLLER://:29093,HOST://:9094"
       KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-3:19092,HOST://localhost:9094"
+
+  # Only for the outbox example
+  postgres:
+    image: postgres:17
+    ports: ["5432:5432"]
+    environment:
+      POSTGRES_PASSWORD: example
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 3s
+      retries: 20

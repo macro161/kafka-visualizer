@@ -1,0 +1,16 @@
+# snippet:start spring-yaml
+spring:
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: payments
+      auto-offset-reset: earliest
+      max-poll-records: 100
+      properties:
+        group.protocol: consumer
+    listener:
+      concurrency: 3      # three consumers in this instance
+      ack-mode: record    # commit after each record
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+# snippet:end

@@ -48,6 +48,34 @@ export const snippets = {
     "file": "LagInspector.java",
     "code": "static Map<Integer, Long> lagByPartition(Admin admin, String groupId)\n        throws Exception {\n    var committed = admin.listConsumerGroupOffsets(groupId)\n        .partitionsToOffsetAndMetadata().get();\n\n    var ends = admin.listOffsets(committed.keySet().stream()\n        .collect(Collectors.toMap(tp -> tp, tp -> OffsetSpec.latest())))\n        .all().get();\n\n    var lag = new TreeMap<Integer, Long>();\n    committed.forEach((tp, offset) -> {\n        // A partition with no commit yet comes back as null.\n        if (offset != null) {\n            lag.put(tp.partition(), ends.get(tp).offset() - offset.offset());\n        }\n    });\n    return lag;\n}"
   },
+  "outbox-write": {
+    "file": "OutboxRelay.java",
+    "code": "db.setAutoCommit(false);\ntry (var order = db.prepareStatement(\n         \"INSERT INTO orders (id, status) VALUES (?, 'CREATED')\");\n     var event = db.prepareStatement(\"\"\"\n         INSERT INTO outbox (event_id, topic, record_key, payload)\n         VALUES (?, ?, ?, ?)\"\"\")) {\n\n    order.setString(1, orderId);\n    order.executeUpdate();\n\n    event.setString(1, UUID.randomUUID().toString());\n    event.setString(2, topic);\n    event.setString(3, orderId);   // the Kafka key\n    event.setString(4, \"{\\\"type\\\":\\\"OrderCreated\\\",\\\"id\\\":\\\"\" + orderId + \"\\\"}\");\n    event.executeUpdate();\n\n    db.commit();                   // both rows or neither\n} catch (SQLException e) {\n    db.rollback();\n    throw e;\n}"
+  },
+  "outbox-relay": {
+    "file": "OutboxRelay.java",
+    "code": "db.setAutoCommit(false);\n// SKIP LOCKED lets a second relay take other rows instead of waiting.\n// It also lets that relay overtake this one: see the edge cases.\ntry (var pick = db.prepareStatement(\"\"\"\n         SELECT id, event_id, topic, record_key, payload\n         FROM outbox ORDER BY id LIMIT 100\n         FOR UPDATE SKIP LOCKED\"\"\");\n     var remove = db.prepareStatement(\"DELETE FROM outbox WHERE id = ?\");\n     var rows = pick.executeQuery()) {\n\n    var sent = new ArrayList<Future<RecordMetadata>>();\n    while (rows.next()) {\n        var record = new ProducerRecord<>(rows.getString(\"topic\"),\n            rows.getString(\"record_key\"), rows.getString(\"payload\"));\n        record.headers().add(\"event-id\",\n            rows.getString(\"event_id\").getBytes(StandardCharsets.UTF_8));\n        sent.add(producer.send(record));\n\n        remove.setLong(1, rows.getLong(\"id\"));\n        remove.addBatch();\n    }\n    for (var result : sent) result.get();   // Kafka has all of them...\n    if (!sent.isEmpty()) remove.executeBatch();\n    db.commit();                            // ...before the rows go away\n    return sent.size();\n} catch (Exception e) {\n    db.rollback();                          // sent again next time\n    throw e;\n}"
+  },
+  "inbox": {
+    "file": "OutboxRelay.java",
+    "code": "var eventId = new String(record.headers().lastHeader(\"event-id\").value(),\n    StandardCharsets.UTF_8);\n\ndb.setAutoCommit(false);\ntry (var inbox = db.prepareStatement(\"\"\"\n        INSERT INTO inbox (consumer, event_id) VALUES (?, ?)\n        ON CONFLICT DO NOTHING\"\"\")) {\n    inbox.setString(1, consumerName);\n    inbox.setString(2, eventId);\n\n    boolean first = inbox.executeUpdate() == 1;\n    if (first) change.apply(db, record.value());\n    db.commit();      // the change and the event id, together\n    return first;     // commit the Kafka offset after this\n} catch (SQLException | RuntimeException e) {\n    db.rollback();\n    throw e;\n}"
+  },
+  "parallel-offsets": {
+    "file": "ParallelConsumer.java",
+    "code": "private final NavigableSet<Long> running = new ConcurrentSkipListSet<>();\nprivate final Map<String, CompletableFuture<Void>> tails =\n    new ConcurrentHashMap<>();\nprivate volatile boolean abandoned;\nprivate long next = -1;\n\n/** Poll thread only. Queues the record behind the last one with its key. */\nvoid submit(ConsumerRecord<String, String> record) {\n    running.add(record.offset());\n    next = record.offset() + 1;\n    var key = record.key() != null ? record.key() : \"@\" + record.offset();\n\n    var before = tails.getOrDefault(key, CompletableFuture.completedFuture(null));\n    var task = before.thenRunAsync(() -> {\n        if (abandoned) throw new CancellationException();\n        handler.accept(record);\n        running.remove(record.offset());   // only after success\n    }, workers);\n\n    tails.put(key, task);\n    task.whenComplete((ok, error) -> {\n        if (error == null) tails.remove(key, task);\n        else if (!abandoned) failure = error;\n    });\n}\n\n/** Everything below this offset is finished. */\nlong safeOffset() {\n    Long oldest = running.ceiling(0L);\n    return oldest != null ? oldest : next;\n}"
+  },
+  "parallel-loop": {
+    "file": "ParallelConsumer.java",
+    "code": "@Override\npublic void run() {\n    try (workers; consumer) {   // the consumer closes first\n        consumer.subscribe(List.of(topic), new HandOver());\n        while (true) {\n            // Never blocks on the work, so max.poll.interval.ms is safe.\n            for (var record : consumer.poll(Duration.ofMillis(100))) {\n                var tp = new TopicPartition(record.topic(), record.partition());\n                work.get(tp).submit(record);\n            }\n            if (failure != null) throw new IllegalStateException(failure);\n\n            work.forEach((tp, part) -> {\n                int unfinished = part.running.size();\n                if (unfinished >= PAUSE_AT) consumer.pause(List.of(tp));\n                else if (unfinished <= RESUME_AT) consumer.resume(List.of(tp));\n            });\n            commitFinished();\n        }\n    } catch (WakeupException e) {\n        // Expected: stop() was called. close() runs onPartitionsRevoked.\n    }\n}"
+  },
+  "parallel-handover": {
+    "file": "ParallelConsumer.java",
+    "code": "private final class HandOver implements ConsumerRebalanceListener {\n    @Override\n    public void onPartitionsAssigned(Collection<TopicPartition> added) {\n        added.forEach(tp -> work.put(tp, new PartitionWork()));\n    }\n\n    @Override\n    public void onPartitionsRevoked(Collection<TopicPartition> gone) {\n        // Finish what is running, commit it, then let go.\n        long deadline = System.nanoTime() + DRAIN_LIMIT.toNanos();\n        for (var tp : gone) {\n            long left = Math.max(0, deadline - System.nanoTime());\n            work.get(tp).drain(Duration.ofNanos(left));\n        }\n        var offsets = finished(gone);\n        forget(gone);\n        if (!offsets.isEmpty()) consumer.commitSync(offsets);\n    }\n\n    @Override\n    public void onPartitionsLost(Collection<TopicPartition> gone) {\n        // Someone else owns them already. Stop, and commit nothing.\n        for (var tp : gone) work.get(tp).abandoned = true;\n        forget(gone);\n    }\n}"
+  },
+  "parallel-stop": {
+    "file": "ParallelConsumer.java",
+    "code": "/** Call from a shutdown hook, then join the thread that runs run(). */\npublic void stop() {\n    consumer.wakeup();   // the only consumer method other threads may call\n}"
+  },
   "partition-for-key": {
     "file": "Partitioning.java",
     "code": "/** What the built-in partitioner does when a record has a key. */\nstatic int partitionFor(String key, int partitionCount) {\n    byte[] bytes = key.getBytes(StandardCharsets.UTF_8);\n    return Utils.toPositive(Utils.murmur2(bytes)) % partitionCount;\n}"
@@ -83,5 +111,33 @@ export const snippets = {
   "tx-loop": {
     "file": "TransactionalPipeline.java",
     "code": "producer.initTransactions();   // fences an older copy of us\nconsumer.subscribe(List.of(input));\n\nwhile (true) {\n    var records = consumer.poll(Duration.ofMillis(500));\n    if (records.isEmpty()) continue;\n\n    producer.beginTransaction();\n    try {\n        var offsets = new HashMap<TopicPartition, OffsetAndMetadata>();\n        for (var r : records) {\n            producer.send(new ProducerRecord<>(\n                output, r.key(), r.value().toUpperCase()));\n            offsets.put(new TopicPartition(r.topic(), r.partition()),\n                new OffsetAndMetadata(r.offset() + 1));\n        }\n        // Output records and input offsets commit together.\n        producer.sendOffsetsToTransaction(\n            offsets, consumer.groupMetadata());\n        producer.commitTransaction();\n    } catch (ProducerFencedException | OutOfOrderSequenceException\n             | AuthorizationException e) {\n        throw e;               // cannot continue: stop\n    } catch (KafkaException e) {\n        producer.abortTransaction();\n        rewindToCommitted();   // read the same records again\n    }\n}"
+  },
+  "streams-topology": {
+    "file": "WindowedCounts.java",
+    "code": "var strings = Serdes.String();\nvar builder = new StreamsBuilder();\n\nbuilder.stream(input, Consumed.with(strings, strings))\n    // The key does not change, so no repartition topic is needed.\n    .groupByKey(Grouped.with(strings, strings))\n    // One-minute windows, open 10 more seconds for late records.\n    .windowedBy(TimeWindows.ofSizeAndGrace(\n        Duration.ofMinutes(1), Duration.ofSeconds(10)))\n    // State lives in RocksDB, backed by a changelog topic.\n    .count(Materialized.<String, Long, WindowStore<Bytes, byte[]>>\n        as(\"clicks-per-minute\"))\n    // One final result per window instead of every update.\n    .suppress(Suppressed.untilWindowCloses(unbounded()))\n    .toStream((w, count) -> w.key() + \"@\" + w.window().start())\n    .mapValues(count -> count.toString())\n    .to(output, Produced.with(strings, strings));"
+  },
+  "streams-join": {
+    "file": "WindowedCounts.java",
+    "code": "KTable<String, String> customer =\n    builder.table(customers, Consumed.with(strings, strings));\n\nKStream<String, String> order =   // value: \"customerId,amount\"\n    builder.stream(orders, Consumed.with(strings, strings));\n\norder\n    // New key, so Streams sends everything through a repartition\n    // topic before the join. That is one extra network round.\n    .selectKey((orderId, value) -> value.split(\",\")[0])\n    .join(customer, (value, name) -> name + \" ordered \" + value)\n    .to(output, Produced.with(strings, strings));"
+  },
+  "streams-config": {
+    "file": "WindowedCounts.java",
+    "code": "props.putAll(Map.of(\n    // Group id, client id prefix and internal topic prefix in one.\n    StreamsConfig.APPLICATION_ID_CONFIG, applicationId,\n    StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, servers,\n    // Output, state and input offsets commit as one transaction.\n    StreamsConfig.PROCESSING_GUARANTEE_CONFIG,\n        StreamsConfig.EXACTLY_ONCE_V2,\n    // A second instance keeps a warm copy of every state store.\n    StreamsConfig.NUM_STANDBY_REPLICAS_CONFIG, 1,\n    // Internal topics are your database. Protect them like one.\n    StreamsConfig.REPLICATION_FACTOR_CONFIG, 3,\n    StreamsConfig.topicPrefix(\"min.insync.replicas\"), 2,\n    StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG,\n        Serdes.StringSerde.class,\n    StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG,\n        Serdes.StringSerde.class));"
+  },
+  "spring-retry-topic": {
+    "file": "EmailListener.java",
+    "code": "// Failed records move to orders-retry-1000, -2000 and -4000,\n// then to orders-dlt. The main topic keeps flowing, out of order.\n@RetryableTopic(\n    attempts = \"4\",\n    backOff = @BackOff(delay = 1_000, multiplier = 2),\n    exclude = InvalidOrderException.class)\n@KafkaListener(id = \"emails\", topics = \"orders\")\nvoid sendEmail(ConsumerRecord<String, String> record) {\n    System.out.println(\"Emailing about \" + record.key());\n}\n\n@DltHandler\nvoid gaveUp(ConsumerRecord<String, String> record) {\n    System.err.println(\"No email for \" + record.key());\n}"
+  },
+  "spring-errors": {
+    "file": "KafkaErrorConfig.java",
+    "code": "/** Spring Boot hands this bean to every @KafkaListener container. */\n@Bean\nCommonErrorHandler errorHandler(KafkaOperations<?, ?> kafka) {\n    // Try again after 1, 2 and 4 seconds. The partition waits meanwhile.\n    var backOff = new ExponentialBackOffWithMaxRetries(3);\n    backOff.setInitialInterval(1_000);\n    backOff.setMultiplier(2);\n\n    // Then publish to \"<topic>-dlt\" and move on.\n    var handler = new DefaultErrorHandler(\n        new DeadLetterPublishingRecoverer(kafka), backOff);\n\n    // Straight to the dead letters: a retry cannot fix these.\n    handler.addNotRetryableExceptions(InvalidOrderException.class);\n    return handler;\n}"
+  },
+  "spring-listener": {
+    "file": "PaymentListener.java",
+    "code": "@KafkaListener(id = \"payments\", topics = \"orders\")\nvoid onOrder(ConsumerRecord<String, String> record) {\n    if (record.value().isBlank()) {\n        throw new InvalidOrderException(\"empty order \" + record.key());\n    }\n    // Do the work here, on this thread. Returning normally means \"done\",\n    // so handing off to @Async would commit work that may still fail.\n    charge(record.key(), record.value());\n}"
+  },
+  "spring-yaml": {
+    "file": "application.yml",
+    "code": "spring:\n  kafka:\n    bootstrap-servers: localhost:9092\n    consumer:\n      group-id: payments\n      auto-offset-reset: earliest\n      max-poll-records: 100\n      properties:\n        group.protocol: consumer\n    listener:\n      concurrency: 3      # three consumers in this instance\n      ack-mode: record    # commit after each record\n  lifecycle:\n    timeout-per-shutdown-phase: 25s"
   }
 };

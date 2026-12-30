@@ -2,16 +2,23 @@
 // on screen is always code that compiles and runs.
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 
-const dir = new URL('../examples/java/src/main/java/dev/kafkavisualizer/', import.meta.url);
+const dirs = [
+  '../examples/java/src/main/java/dev/kafkavisualizer/',
+  '../examples/spring/src/main/java/dev/kafkavisualizer/spring/',
+  '../examples/spring/src/main/resources/',
+].map(d => new URL(d, import.meta.url));
 const out = {};
 
-for (const file of readdirSync(dir).sort()) {
+const files = dirs.flatMap(dir => readdirSync(dir).sort().map(file => [dir, file]));
+
+for (const [dir, file] of files) {
   let name = null, lines = [];
   for (const line of readFileSync(new URL(file, dir), 'utf8').split('\n')) {
     const start = line.match(/snippet:start (\S+)/);
     if (start) { name = start[1]; lines = []; continue; }
     if (line.includes('snippet:end')) {
       const indent = Math.min(...lines.filter(l => l.trim()).map(l => l.match(/^ */)[0].length));
+      if (out[name]) throw new Error(`${file}: snippet ${name} exists already`);
       out[name] = { file, code: lines.map(l => l.slice(indent)).join('\n') };
       name = null;
       continue;

@@ -1,5 +1,6 @@
 package dev.kafkavisualizer;
 
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -135,6 +136,53 @@ public final class RunAll {
             var w2 = new SharedQueueWorker(SERVERS, jobs, shareGroup, job);
             runUntil(() -> doneJobs.size() == 20, List.of(w1, w2), () -> { w1.stop(); w2.stop(); });
             check(doneJobs.size() == 20 && failedOnce.get() >= 2, "20 jobs done, the released one was redelivered");
+
+            step("Chapter 15: one poll thread, many workers");
+            var finished = new AtomicInteger();
+            String parallelGroup = "parallel-" + RUN;
+            var parallel = new ParallelConsumer(SERVERS, clicks, parallelGroup, r -> finished.incrementAndGet());
+            runUntil(() -> finished.get() >= 1500, List.of(parallel), parallel::stop);
+            check(finished.get() >= 1500, "workers finished all 1500 records");
+            var left = LagInspector.lagByPartition(admin, parallelGroup);
+            check(left.values().stream().mapToLong(Long::longValue).sum() == 0, "everything committed on shutdown");
+
+            String jdbc = System.getenv("JDBC_URL");
+            if (jdbc != null) {
+                step("Chapter 16: outbox and inbox");
+                String orderEvents = topic(admin, "order-events", 1);
+                try (var db = DriverManager.getConnection(jdbc)) {
+                    OutboxRelay.createTables(db);
+                    OutboxRelay.placeOrder(db, orderEvents, "order-" + RUN);
+                    check(OutboxRelay.relayBatch(db, producer) == 1, "relay sent the event");
+                    check(OutboxRelay.relayBatch(db, producer) == 0, "and removed it from the outbox");
+                    List<Boolean> firstTime = new java.util.concurrent.CopyOnWriteArrayList<>();
+                    var inbox = new GroupConsumer(SERVERS, orderEvents, "inbox-" + RUN, r -> {
+                        try {
+                            for (int i = 0; i < 2; i++) {
+                                firstTime.add(OutboxRelay.handleOnce(db, "mail-" + RUN, r, (conn, payload) -> { }));
+                            }
+                        } catch (java.sql.SQLException e) {
+                            throw new IllegalStateException(e);
+                        }
+                    });
+                    runUntil(() -> firstTime.size() >= 2, List.of(inbox), inbox::stop);
+                    check(firstTime.equals(List.of(true, false)), "inbox accepted it once and skipped the repeat");
+                }
+            }
+
+            step("Chapter 17: windowed counts with Kafka Streams");
+            String input = topic(admin, "clicks-in", 3), counts = topic(admin, "clicks-out", 3);
+            long base = System.currentTimeMillis() / 60_000 * 60_000 - 600_000;
+            for (long at : new long[] {base, base + 1_000, base + 120_000}) {
+                producer.send(new ProducerRecord<>(input, null, at, "anna", "click")).get();
+            }
+            Map<String, String> windows = new ConcurrentHashMap<>();
+            var countReader = new GroupConsumer(SERVERS, counts, "counts-reader-" + RUN,
+                r -> windows.put(r.key(), r.value()));
+            try (var app = WindowedCounts.start(SERVERS, "counts-" + RUN, input, counts)) {
+                runUntil(() -> windows.containsKey("anna@" + base), List.of(countReader), countReader::stop);
+            }
+            check("2".equals(windows.get("anna@" + base)), "two clicks counted in the first window");
 
             System.out.println("\nAll examples passed.");
         }
